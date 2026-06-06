@@ -17,6 +17,7 @@ model RiskHazard {
   riskLevel        String
   status           String           @default("PENDING")
   isKeyControl     Boolean          @default(false)
+  isMajorRiskEvent Boolean          @default(false)
   responsibleUnit  String?
   controlMeasures  String?
   deadline         DateTime?
@@ -27,6 +28,7 @@ model RiskHazard {
   updatedAt        DateTime         @updatedAt
   disposalRecords  DisposalRecord[]
   levelChanges     RiskLevelChange[]
+  majorRiskEvents  MajorRiskEvent[]
 }
 
 model DisposalRecord {
@@ -62,4 +64,79 @@ model HighRiskArea {
   createdAt    DateTime     @default(now())
   updatedAt    DateTime     @updatedAt
   @@unique([area, hazardType])
+}
+
+model MajorRiskEvent {
+  id                  Int                       @id @default(autoincrement())
+  eventNo             String                    @unique
+  hazardId            Int
+  responseLevel       String
+  responseStatus      String                    @default("PENDING")
+  escalationReason    String
+  riskSituation       String
+  startedAt           DateTime?
+  endedAt             DateTime?
+  operator            String
+  createdAt           DateTime                  @default(now())
+  updatedAt           DateTime                  @updatedAt
+  hazard              RiskHazard                @relation(fields: [hazardId], references: [id])
+  controlGroups       StabilityControlGroup[]
+  situationAssessments RiskSituationAssessment[]
+  responseAdjustments ResponseAdjustment[]
+}
+
+model StabilityControlGroup {
+  id                  Int                   @id @default(autoincrement())
+  eventId             Int
+  groupName           String
+  leadUnit            String
+  memberUnits         String
+  groupLeader         String
+  deputyLeaders       String?
+  establishedAt       DateTime              @default(now())
+  createdAt           DateTime              @default(now())
+  updatedAt           DateTime              @updatedAt
+  event               MajorRiskEvent        @relation(fields: [eventId], references: [id])
+  packageResponsibilities PackageResponsibility[]
+}
+
+model PackageResponsibility {
+  id                 Int                   @id @default(autoincrement())
+  groupId            Int
+  responsibleUnit    String
+  responsiblePerson  String
+  packagePhase       String
+  packageMeasures    String
+  arrivalDeadline    DateTime
+  arrivalStatus      String                @default("PENDING")
+  arrivedAt          DateTime?
+  remarks            String?
+  createdAt          DateTime              @default(now())
+  updatedAt          DateTime              @updatedAt
+  group              StabilityControlGroup @relation(fields: [groupId], references: [id])
+}
+
+model RiskSituationAssessment {
+  id              Int            @id @default(autoincrement())
+  eventId         Int
+  assessmentTime  DateTime       @default(now())
+  currentLevel    String
+  riskTrend       String
+  assessment      String
+  suggestions     String
+  assessedBy      String
+  createdAt       DateTime       @default(now())
+  event           MajorRiskEvent @relation(fields: [eventId], references: [id])
+}
+
+model ResponseAdjustment {
+  id             Int            @id @default(autoincrement())
+  eventId        Int
+  oldLevel       String
+  newLevel       String
+  adjustmentReason String
+  adjustedAt     DateTime       @default(now())
+  operator       String
+  createdAt      DateTime       @default(now())
+  event          MajorRiskEvent @relation(fields: [eventId], references: [id])
 }

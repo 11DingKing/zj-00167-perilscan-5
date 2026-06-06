@@ -41,7 +41,18 @@ const {
   RISK_LEVEL,
   HAZARD_STATUS,
   RISK_TREND,
+  RESPONSE_LEVEL,
+  RESPONSE_STATUS,
+  PACKAGE_PHASE,
+  ARRIVAL_STATUS,
 } = require("../validations");
+
+const {
+  RESPONSE_LEVEL_LABEL,
+  RESPONSE_STATUS_LABEL,
+  PACKAGE_PHASE_LABEL,
+  ARRIVAL_STATUS_LABEL,
+} = require("../constants");
 
 const prisma = new PrismaClient();
 
@@ -207,6 +218,164 @@ async function canResolveHazard(hazardId) {
   return { canResolve: true };
 }
 
+async function generateEventNo() {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+
+  const prefix = `FX${year}${month}${day}`;
+
+  const lastEvent = await prisma.majorRiskEvent.findFirst({
+    where: {
+      eventNo: {
+        startsWith: prefix,
+      },
+    },
+    orderBy: {
+      eventNo: "desc",
+    },
+  });
+
+  let sequence = 1;
+  if (lastEvent) {
+    const lastSeq = parseInt(lastEvent.eventNo.slice(prefix.length));
+    sequence = lastSeq + 1;
+  }
+
+  return `${prefix}${String(sequence).padStart(3, "0")}`;
+}
+
+function formatMajorRiskEvent(event) {
+  if (!event) return null;
+  return {
+    ...event,
+    responseLevelLabel:
+      RESPONSE_LEVEL_LABEL[event.responseLevel] || event.responseLevel,
+    responseStatusLabel:
+      RESPONSE_STATUS_LABEL[event.responseStatus] || event.responseStatus,
+  };
+}
+
+function formatControlGroup(group) {
+  if (!group) return null;
+  let memberUnitsArray = [];
+  try {
+    memberUnitsArray = JSON.parse(group.memberUnits);
+  } catch {
+    memberUnitsArray = group.memberUnits ? [group.memberUnits] : [];
+  }
+  let deputyLeadersArray = [];
+  try {
+    if (group.deputyLeaders) {
+      deputyLeadersArray = JSON.parse(group.deputyLeaders);
+    }
+  } catch {
+    deputyLeadersArray = group.deputyLeaders ? [group.deputyLeaders] : [];
+  }
+  return {
+    ...group,
+    memberUnits: memberUnitsArray,
+    deputyLeaders: deputyLeadersArray,
+  };
+}
+
+function formatPackageResponsibility(responsibility) {
+  if (!responsibility) return null;
+  return {
+    ...responsibility,
+    packagePhaseLabel:
+      PACKAGE_PHASE_LABEL[responsibility.packagePhase] ||
+      responsibility.packagePhase,
+    arrivalStatusLabel:
+      ARRIVAL_STATUS_LABEL[responsibility.arrivalStatus] ||
+      responsibility.arrivalStatus,
+  };
+}
+
+function formatSituationAssessment(assessment) {
+  if (!assessment) return null;
+  return {
+    ...assessment,
+    currentLevelLabel:
+      RISK_LEVEL_LABEL[assessment.currentLevel] || assessment.currentLevel,
+    riskTrendLabel:
+      RISK_TREND_LABEL[assessment.riskTrend] || assessment.riskTrend,
+  };
+}
+
+function formatResponseAdjustment(adjustment) {
+  if (!adjustment) return null;
+  return {
+    ...adjustment,
+    oldLevelLabel:
+      RESPONSE_LEVEL_LABEL[adjustment.oldLevel] || adjustment.oldLevel,
+    newLevelLabel:
+      RESPONSE_LEVEL_LABEL[adjustment.newLevel] || adjustment.newLevel,
+  };
+}
+
+async function canLiftResponse(eventId) {
+  const event = await prisma.majorRiskEvent.findUnique({
+    where: { id: eventId },
+    include: {
+      situationAssessments: {
+        orderBy: { createdAt: "desc" },
+        take: 2,
+      },
+      controlGroups: {
+        include: {
+          packageResponsibilities: true,
+        },
+      },
+    },
+  });
+
+  if (!event) return { canLift: false, reason: "事件不存在" };
+
+  if (event.responseStatus === RESPONSE_STATUS.LIFTED) {
+    return { canLift: false, reason: "响应已解除" };
+  }
+
+  const recentAssessments = event.situationAssessments;
+  if (recentAssessments.length < 2) {
+    return { canLift: false, reason: "需要至少2次连续态势研判" };
+  }
+
+  const allDown = recentAssessments.every(
+    (a) =>
+      (a.currentLevel === RISK_LEVEL.LOW ||
+        a.currentLevel === RISK_LEVEL.NORMAL) &&
+      a.riskTrend === RISK_TREND.DOWN,
+  );
+
+  if (!allDown) {
+    return {
+      canLift: false,
+      reason: "近2次研判结果未满足连续下降至可控级别",
+    };
+  }
+
+  const allArrived = event.controlGroups.every((group) =>
+    group.packageResponsibilities.every(
+      (pr) => pr.arrivalStatus === ARRIVAL_STATUS.ARRIVED,
+    ),
+  );
+
+  if (!allArrived) {
+    return { canLift: false, reason: "存在未到岗的包保责任" };
+  }
+
+  return { canLift: true };
+}
+
+function calculateResponseDuration(startedAt, endedAt) {
+  if (!startedAt) return 0;
+  const end = endedAt || new Date();
+  const diffMs = end - startedAt;
+  return Math.round(diffMs / (1000 * 60 * 60));
+}
+
 module.exports = {
   generateHazardNo,
   formatHazard,
@@ -215,4 +384,12 @@ module.exports = {
   checkAndHandleRebound,
   canResolveHazard,
   HIGH_RISK_THRESHOLD,
+  generateEventNo,
+  formatMajorRiskEvent,
+  formatControlGroup,
+  formatPackageResponsibility,
+  formatSituationAssessment,
+  formatResponseAdjustment,
+  canLiftResponse,
+  calculateResponseDuration,
 };

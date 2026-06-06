@@ -10,6 +10,7 @@ const {
   RISK_LEVEL,
   HAZARD_STATUS,
   RISK_TREND,
+  RESPONSE_STATUS,
 } = require("../validations");
 const {
   generateHazardNo,
@@ -18,7 +19,10 @@ const {
   updateHighRiskAreas,
   checkAndHandleRebound,
   canResolveHazard,
+  formatMajorRiskEvent,
+  calculateResponseDuration,
 } = require("../utils/helpers");
+const { RESPONSE_LEVEL_LABEL, RESPONSE_STATUS_LABEL } = require("../constants");
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -36,6 +40,8 @@ router.get("/", async (req, res, next) => {
     if (filters.source) where.source = filters.source;
     if (typeof filters.isKeyControl === "boolean")
       where.isKeyControl = filters.isKeyControl;
+    if (typeof filters.isMajorRiskEvent === "boolean")
+      where.isMajorRiskEvent = filters.isMajorRiskEvent;
 
     const [total, hazards] = await Promise.all([
       prisma.riskHazard.count({ where }),
@@ -44,13 +50,17 @@ router.get("/", async (req, res, next) => {
         skip: (page - 1) * pageSize,
         take: pageSize,
         orderBy: [
+          { isMajorRiskEvent: "desc" },
           { isKeyControl: "desc" },
           { riskLevel: "asc" },
           { createdAt: "desc" },
         ],
         include: {
           _count: {
-            select: { disposalRecords: true },
+            select: {
+              disposalRecords: true,
+              majorRiskEvents: true,
+            },
           },
         },
       }),
@@ -59,6 +69,7 @@ router.get("/", async (req, res, next) => {
     const formattedHazards = hazards.map((h) => ({
       ...formatHazard(h),
       disposalCount: h._count.disposalRecords,
+      majorRiskEventCount: h._count.majorRiskEvents,
     }));
 
     res.json({
@@ -88,6 +99,17 @@ router.get("/:id", async (req, res, next) => {
         levelChanges: {
           orderBy: { createdAt: "desc" },
         },
+        majorRiskEvents: {
+          orderBy: { createdAt: "desc" },
+          include: {
+            _count: {
+              select: {
+                controlGroups: true,
+                situationAssessments: true,
+              },
+            },
+          },
+        },
       },
     });
 
@@ -101,6 +123,16 @@ router.get("/:id", async (req, res, next) => {
     const formatted = formatHazard(hazard);
     formatted.disposalRecords =
       hazard.disposalRecords.map(formatDisposalRecord);
+    formatted.levelChanges = hazard.levelChanges;
+    formatted.majorRiskEvents = hazard.majorRiskEvents.map((e) => {
+      const event = formatMajorRiskEvent(e);
+      return {
+        ...event,
+        controlGroupCount: e._count?.controlGroups,
+        assessmentCount: e._count?.situationAssessments,
+        responseDuration: calculateResponseDuration(e.startedAt, e.endedAt),
+      };
+    });
 
     res.json({
       success: true,
@@ -215,41 +247,67 @@ router.post("/:id/disposal", async (req, res, next) => {
       body.operator,
     );
 
-    const disposalRecord = await prisma.disposalRecord.create({
-      data: {
-        ...body,
-        hazardId: parseInt(id),
-      },
-    });
+    const result = await prisma.$transaction(async (tx) => {
+      const disposalRecord = await tx.disposalRecord.create({
+        data: {
+          ...body,
+          hazardId: parseInt(id),
+        },
+      });
 
-    const updateData = {
-      riskLevel: body.currentLevel,
-      status:
-        body.riskTrend === RISK_TREND.DOWN &&
-        body.currentLevel === RISK_LEVEL.NORMAL
-          ? HAZARD_STATUS.RESOLVED
-          : hazard.status === HAZARD_STATUS.PENDING
-            ? HAZARD_STATUS.PROCESSING
-            : hazard.status,
-    };
+      const updateData = {
+        riskLevel: body.currentLevel,
+        status:
+          body.riskTrend === RISK_TREND.DOWN &&
+          body.currentLevel === RISK_LEVEL.NORMAL
+            ? HAZARD_STATUS.RESOLVED
+            : hazard.status === HAZARD_STATUS.PENDING
+              ? HAZARD_STATUS.PROCESSING
+              : hazard.status,
+      };
 
-    if (reboundResult?.rebound) {
-      updateData.status = HAZARD_STATUS.REBOUND;
-    }
+      if (reboundResult?.rebound) {
+        updateData.status = HAZARD_STATUS.REBOUND;
+      }
 
-    await prisma.riskHazard.update({
-      where: { id: parseInt(id) },
-      data: updateData,
+      await tx.riskHazard.update({
+        where: { id: parseInt(id) },
+        data: updateData,
+      });
+
+      if (hazard.isMajorRiskEvent && body.description) {
+        const activeEvent = await tx.majorRiskEvent.findFirst({
+          where: {
+            hazardId: parseInt(id),
+            responseStatus: {
+              not: RESPONSE_STATUS.LIFTED,
+            },
+          },
+        });
+
+        if (activeEvent) {
+          await tx.majorRiskEvent.update({
+            where: { id: activeEvent.id },
+            data: {
+              riskSituation: body.description,
+            },
+          });
+        }
+      }
+
+      return { disposalRecord, updateData };
     });
 
     await updateHighRiskAreas();
 
     res.json({
       success: true,
-      data: formatDisposalRecord(disposalRecord),
+      data: formatDisposalRecord(result.disposalRecord),
       message: reboundResult?.rebound
         ? "处置记录已登记，注意：风险已反弹！"
-        : "处置记录登记成功",
+        : hazard.isMajorRiskEvent
+          ? "处置记录已登记，重大风险事件态势已同步更新"
+          : "处置记录登记成功",
     });
   } catch (error) {
     next(error);
@@ -321,6 +379,22 @@ router.post("/:id/resolve", async (req, res, next) => {
       });
     }
 
+    const activeEvent = await prisma.majorRiskEvent.findFirst({
+      where: {
+        hazardId: parseInt(id),
+        responseStatus: {
+          not: RESPONSE_STATUS.LIFTED,
+        },
+      },
+    });
+
+    if (activeEvent) {
+      return res.status(400).json({
+        success: false,
+        message: "该隐患存在未解除的重大风险事件，请先解除响应再结案",
+      });
+    }
+
     const hazard = await prisma.riskHazard.update({
       where: { id: parseInt(id) },
       data: {
@@ -358,11 +432,40 @@ router.delete("/:id", async (req, res, next) => {
       });
     }
 
-    await prisma.$transaction([
-      prisma.disposalRecord.deleteMany({ where: { hazardId: parseInt(id) } }),
-      prisma.riskLevelChange.deleteMany({ where: { hazardId: parseInt(id) } }),
-      prisma.riskHazard.delete({ where: { id: parseInt(id) } }),
-    ]);
+    await prisma.$transaction(async (tx) => {
+      const events = await tx.majorRiskEvent.findMany({
+        where: { hazardId: parseInt(id) },
+        select: { id: true },
+      });
+      const eventIds = events.map((e) => e.id);
+
+      const groups = await tx.stabilityControlGroup.findMany({
+        where: { eventId: { in: eventIds } },
+        select: { id: true },
+      });
+      const groupIds = groups.map((g) => g.id);
+
+      await tx.packageResponsibility.deleteMany({
+        where: { groupId: { in: groupIds } },
+      });
+      await tx.stabilityControlGroup.deleteMany({
+        where: { eventId: { in: eventIds } },
+      });
+      await tx.riskSituationAssessment.deleteMany({
+        where: { eventId: { in: eventIds } },
+      });
+      await tx.responseAdjustment.deleteMany({
+        where: { eventId: { in: eventIds } },
+      });
+      await tx.majorRiskEvent.deleteMany({
+        where: { hazardId: parseInt(id) },
+      });
+      await tx.disposalRecord.deleteMany({ where: { hazardId: parseInt(id) } });
+      await tx.riskLevelChange.deleteMany({
+        where: { hazardId: parseInt(id) },
+      });
+      await tx.riskHazard.delete({ where: { id: parseInt(id) } });
+    });
 
     await updateHighRiskAreas();
 

@@ -36,23 +36,40 @@ const {
   RISK_LEVEL,
   HAZARD_STATUS,
   HAZARD_SOURCE,
+  RESPONSE_LEVEL,
+  RESPONSE_STATUS,
 } = require("../validations");
-const { updateHighRiskAreas } = require("../utils/helpers");
+const {
+  updateHighRiskAreas,
+  calculateResponseDuration,
+} = require("../utils/helpers");
+const { RESPONSE_LEVEL_LABEL, RESPONSE_STATUS_LABEL } = require("../constants");
 
 const router = express.Router();
 const prisma = new PrismaClient();
 
 router.get("/", async (req, res, next) => {
   try {
-    const [allHazards, keyControlHazards, highRiskAreas] = await Promise.all([
-      prisma.riskHazard.findMany(),
-      prisma.riskHazard.findMany({
-        where: { isKeyControl: true },
-      }),
-      prisma.highRiskArea.findMany({
-        orderBy: { hazardCount: "desc" },
-      }),
-    ]);
+    const [allHazards, keyControlHazards, highRiskAreas, majorRiskEvents] =
+      await Promise.all([
+        prisma.riskHazard.findMany(),
+        prisma.riskHazard.findMany({
+          where: { isKeyControl: true },
+        }),
+        prisma.highRiskArea.findMany({
+          orderBy: { hazardCount: "desc" },
+        }),
+        prisma.majorRiskEvent.findMany({
+          include: {
+            hazard: {
+              select: {
+                area: true,
+                type: true,
+              },
+            },
+          },
+        }),
+      ]);
 
     const typeStats = {};
     Object.values(HAZARD_TYPE).forEach((type) => {
@@ -159,6 +176,91 @@ router.get("/", async (req, res, next) => {
       hazardTypeLabel: HAZARD_TYPE_LABEL[area.hazardType] || area.hazardType,
     }));
 
+    const majorRiskEventCount = majorRiskEvents.length;
+    const activeMajorRiskEvents = majorRiskEvents.filter(
+      (e) => e.responseStatus !== RESPONSE_STATUS.LIFTED,
+    ).length;
+    const liftedMajorRiskEvents = majorRiskEvents.filter(
+      (e) => e.responseStatus === RESPONSE_STATUS.LIFTED,
+    ).length;
+    const liftRate =
+      majorRiskEventCount > 0
+        ? Math.round((liftedMajorRiskEvents / majorRiskEventCount) * 100)
+        : 0;
+
+    const responseLevelStats = {};
+    Object.values(RESPONSE_LEVEL).forEach((level) => {
+      const events = majorRiskEvents.filter((e) => e.responseLevel === level);
+      const totalDuration = events.reduce((sum, e) => {
+        if (e.startedAt) {
+          return sum + calculateResponseDuration(e.startedAt, e.endedAt);
+        }
+        return sum;
+      }, 0);
+      const avgDuration =
+        events.length > 0 ? Math.round(totalDuration / events.length) : 0;
+      responseLevelStats[level] = {
+        count: events.length,
+        label: RESPONSE_LEVEL_LABEL[level],
+        totalDuration,
+        avgDuration,
+        activeCount: events.filter(
+          (e) => e.responseStatus !== RESPONSE_STATUS.LIFTED,
+        ).length,
+        liftedCount: events.filter(
+          (e) => e.responseStatus === RESPONSE_STATUS.LIFTED,
+        ).length,
+      };
+    });
+
+    const responseStatusStats = {};
+    Object.values(RESPONSE_STATUS).forEach((status) => {
+      responseStatusStats[status] = {
+        count: majorRiskEvents.filter((e) => e.responseStatus === status)
+          .length,
+        label: RESPONSE_STATUS_LABEL[status],
+      };
+    });
+
+    const majorRiskAreaStats = {};
+    majorRiskEvents.forEach((e) => {
+      const area = e.hazard?.area;
+      if (!area) return;
+      if (!majorRiskAreaStats[area]) {
+        majorRiskAreaStats[area] = { area, count: 0, activeCount: 0 };
+      }
+      majorRiskAreaStats[area].count++;
+      if (e.responseStatus !== RESPONSE_STATUS.LIFTED) {
+        majorRiskAreaStats[area].activeCount++;
+      }
+    });
+    const majorRiskAreaDistribution = Object.values(majorRiskAreaStats)
+      .sort((a, b) => b.count - a.count)
+      .map((item) => ({
+        ...item,
+        liftRate:
+          item.count > 0
+            ? Math.round(((item.count - item.activeCount) / item.count) * 100)
+            : 0,
+      }));
+
+    const responseTimeliness = majorRiskEvents
+      .filter(
+        (e) =>
+          e.responseStatus === RESPONSE_STATUS.LIFTED &&
+          e.startedAt &&
+          e.endedAt,
+      )
+      .map((e) => ({
+        eventNo: e.eventNo,
+        responseLevel: e.responseLevel,
+        responseLevelLabel: RESPONSE_LEVEL_LABEL[e.responseLevel],
+        duration: calculateResponseDuration(e.startedAt, e.endedAt),
+        area: e.hazard?.area,
+      }))
+      .sort((a, b) => b.duration - a.duration)
+      .slice(0, 10);
+
     res.json({
       success: true,
       data: {
@@ -172,6 +274,10 @@ router.get("/", async (req, res, next) => {
           reboundCount,
           resolutionRate,
           keyControlOnTimeRate,
+          majorRiskEventCount,
+          activeMajorRiskEvents,
+          liftedMajorRiskEvents,
+          majorRiskLiftRate: liftRate,
         },
         typeStats,
         levelStats,
@@ -180,6 +286,12 @@ router.get("/", async (req, res, next) => {
         areaDistribution,
         highRiskAreas: formattedHighRiskAreas,
         highRiskAreaCount: formattedHighRiskAreas.length,
+        majorRiskStats: {
+          responseLevelStats,
+          responseStatusStats,
+          areaDistribution: majorRiskAreaDistribution,
+          responseTimeliness,
+        },
       },
     });
   } catch (error) {
