@@ -1,0 +1,65 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = "file:./dev.db"
+}
+
+model RiskHazard {
+  id               Int              @id @default(autoincrement())
+  hazardNo         String           @unique
+  type             String
+  area             String
+  description      String
+  source           String
+  riskLevel        String
+  status           String           @default("PENDING")
+  isKeyControl     Boolean          @default(false)
+  responsibleUnit  String?
+  controlMeasures  String?
+  deadline         DateTime?
+  isResolved       Boolean          @default(false)
+  verifiedBy       String?
+  verifiedAt       DateTime?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+  disposalRecords  DisposalRecord[]
+  levelChanges     RiskLevelChange[]
+}
+
+model DisposalRecord {
+  id              Int           @id @default(autoincrement())
+  hazardId        Int
+  measures        String
+  riskTrend       String
+  currentLevel    String
+  operator        String
+  description     String?
+  isVerified      Boolean       @default(false)
+  createdAt       DateTime      @default(now())
+  hazard          RiskHazard    @relation(fields: [hazardId], references: [id])
+}
+
+model RiskLevelChange {
+  id            Int          @id @default(autoincrement())
+  hazardId      Int
+  oldLevel      String
+  newLevel      String
+  changeReason  String
+  operator      String
+  createdAt     DateTime     @default(now())
+  hazard        RiskHazard   @relation(fields: [hazardId], references: [id])
+}
+
+model HighRiskArea {
+  id           Int          @id @default(autoincrement())
+  area         String
+  hazardType   String
+  hazardCount  Int
+  alertMessage String
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+  @@unique([area, hazardType])
+}
