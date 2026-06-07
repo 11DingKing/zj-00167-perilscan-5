@@ -1,3 +1,8 @@
+const path = require("path");
+if (!process.env.DATABASE_URL) {
+  process.env.DATABASE_URL = `file:${path.join(__dirname, "..", "prisma", "dev.db")}`;
+}
+
 const express = require("express");
 const cors = require("cors");
 const { PrismaClient } = require("@prisma/client");

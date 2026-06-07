@@ -1,3 +1,8 @@
+const path = require("path");
+if (!process.env.DATABASE_URL) {
+  process.env.DATABASE_URL = `file:${path.join(__dirname, "dev.db")}`;
+}
+
 const { PrismaClient } = require("@prisma/client");
 
 const HAZARD_TYPE = {

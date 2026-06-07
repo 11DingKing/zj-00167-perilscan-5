@@ -7,7 +7,12 @@
     "dev": "nodemon src/server.js",
     "seed": "node prisma/seed.js",
     "prisma:generate": "prisma generate",
-    "prisma:migrate": "prisma migrate dev --name init"
+    "prisma:migrate": "prisma migrate dev --name init",
+    "test": "jest --testTimeout=30000 --forceExit",
+    "test:setup": "node tests/setup.js"
+  },
+  "jest": {
+    "testEnvironment": "node"
   },
   "dependencies": {
     "@prisma/client": "^5.10.2",
@@ -16,7 +21,9 @@
     "zod": "^3.22.4"
   },
   "devDependencies": {
+    "jest": "^30.4.2",
     "nodemon": "^3.1.0",
-    "prisma": "^5.10.2"
+    "prisma": "^5.10.2",
+    "supertest": "^7.2.2"
   }
 }
