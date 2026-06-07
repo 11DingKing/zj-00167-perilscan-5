@@ -33,6 +33,7 @@ const {
   formatResponseAdjustment,
   canLiftResponse,
   calculateResponseDuration,
+  updateHighRiskAreas,
 } = require("../utils/helpers");
 
 const router = express.Router();
@@ -450,54 +451,51 @@ router.post("/package-responsibility", async (req, res, next) => {
   }
 });
 
-router.put(
-  "/package-responsibility/:id/arrival",
-  async (req, res, next) => {
-    try {
-      const { id } = req.params;
-      const body = updateArrivalStatusSchema.parse(req.body);
+router.put("/package-responsibility/:id/arrival", async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const body = updateArrivalStatusSchema.parse(req.body);
 
-      const responsibility = await prisma.packageResponsibility.findUnique({
-        where: { id: parseInt(id) },
+    const responsibility = await prisma.packageResponsibility.findUnique({
+      where: { id: parseInt(id) },
+    });
+
+    if (!responsibility) {
+      return res.status(404).json({
+        success: false,
+        message: "包保责任不存在",
       });
-
-      if (!responsibility) {
-        return res.status(404).json({
-          success: false,
-          message: "包保责任不存在",
-        });
-      }
-
-      const updateData = {
-        arrivalStatus: body.arrivalStatus,
-        remarks: body.remarks,
-      };
-
-      if (body.arrivalStatus === ARRIVAL_STATUS.ARRIVED) {
-        updateData.arrivedAt = new Date();
-      }
-
-      const updated = await prisma.packageResponsibility.update({
-        where: { id: parseInt(id) },
-        data: updateData,
-      });
-
-      res.json({
-        success: true,
-        data: formatPackageResponsibility(updated),
-        message: `到岗状态已更新为${
-          body.arrivalStatus === ARRIVAL_STATUS.ARRIVED
-            ? "已到岗"
-            : body.arrivalStatus === ARRIVAL_STATUS.DELAYED
-              ? "延迟到岗"
-              : "待到岗"
-        }`,
-      });
-    } catch (error) {
-      next(error);
     }
-  },
-);
+
+    const updateData = {
+      arrivalStatus: body.arrivalStatus,
+      remarks: body.remarks,
+    };
+
+    if (body.arrivalStatus === ARRIVAL_STATUS.ARRIVED) {
+      updateData.arrivedAt = new Date();
+    }
+
+    const updated = await prisma.packageResponsibility.update({
+      where: { id: parseInt(id) },
+      data: updateData,
+    });
+
+    res.json({
+      success: true,
+      data: formatPackageResponsibility(updated),
+      message: `到岗状态已更新为${
+        body.arrivalStatus === ARRIVAL_STATUS.ARRIVED
+          ? "已到岗"
+          : body.arrivalStatus === ARRIVAL_STATUS.DELAYED
+            ? "延迟到岗"
+            : "待到岗"
+      }`,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
 
 router.post("/situation-assessment", async (req, res, next) => {
   try {
@@ -549,6 +547,8 @@ router.post("/situation-assessment", async (req, res, next) => {
 
       return newAssessment;
     });
+
+    await updateHighRiskAreas();
 
     res.status(201).json({
       success: true,
@@ -648,6 +648,31 @@ router.post("/lift", async (req, res, next) => {
     }
 
     const result = await prisma.$transaction(async (tx) => {
+      const hazard = await tx.riskHazard.findUnique({
+        where: { id: event.hazardId },
+        include: {
+          disposalRecords: {
+            orderBy: { createdAt: "desc" },
+            take: 1,
+          },
+          majorRiskEvents: {
+            where: {
+              responseStatus: { not: RESPONSE_STATUS.LIFTED },
+              id: { not: body.eventId },
+            },
+          },
+        },
+      });
+
+      const targetLevel =
+        hazard.disposalRecords[0]?.currentLevel || hazard.riskLevel;
+      const isKeyControl =
+        targetLevel === RISK_LEVEL.HIGH || targetLevel === RISK_LEVEL.MEDIUM;
+
+      if (isKeyControl) {
+        throw new Error("风险等级仍处于中高风险，不能解除管控");
+      }
+
       const updatedEvent = await tx.majorRiskEvent.update({
         where: { id: body.eventId },
         data: {
@@ -656,15 +681,22 @@ router.post("/lift", async (req, res, next) => {
         },
       });
 
+      const hasOtherActiveEvents = hazard.majorRiskEvents.length > 0;
+
       await tx.riskHazard.update({
         where: { id: event.hazardId },
         data: {
           status: HAZARD_STATUS.CONTROLLED,
+          riskLevel: targetLevel,
+          isKeyControl: hasOtherActiveEvents ? true : isKeyControl,
+          isMajorRiskEvent: hasOtherActiveEvents,
         },
       });
 
       return updatedEvent;
     });
+
+    await updateHighRiskAreas();
 
     res.json({
       success: true,

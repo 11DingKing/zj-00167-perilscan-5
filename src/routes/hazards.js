@@ -258,10 +258,9 @@ router.post("/:id/disposal", async (req, res, next) => {
       const updateData = {
         riskLevel: body.currentLevel,
         status:
-          body.riskTrend === RISK_TREND.DOWN &&
-          body.currentLevel === RISK_LEVEL.NORMAL
-            ? HAZARD_STATUS.RESOLVED
-            : hazard.status === HAZARD_STATUS.PENDING
+          hazard.status === HAZARD_STATUS.PENDING
+            ? HAZARD_STATUS.PROCESSING
+            : hazard.status === HAZARD_STATUS.REBOUND
               ? HAZARD_STATUS.PROCESSING
               : hazard.status,
       };

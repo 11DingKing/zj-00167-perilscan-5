@@ -110,43 +110,96 @@ async function updateHighRiskAreas() {
   const hazards = await prisma.riskHazard.findMany({
     where: {
       status: {
-        notIn: ["CLOSED", "RESOLVED"],
+        in: [
+          HAZARD_STATUS.PENDING,
+          HAZARD_STATUS.PROCESSING,
+          HAZARD_STATUS.REBOUND,
+        ],
       },
+      isResolved: false,
     },
     select: {
       area: true,
       type: true,
+      riskLevel: true,
     },
   });
 
   const areaTypeCount = {};
+  const areaTypeHighCount = {};
+
   hazards.forEach((h) => {
     const key = `${h.area}|${h.type}`;
     areaTypeCount[key] = (areaTypeCount[key] || 0) + 1;
+
+    if (h.riskLevel === RISK_LEVEL.HIGH || h.riskLevel === RISK_LEVEL.MEDIUM) {
+      areaTypeHighCount[key] = (areaTypeHighCount[key] || 0) + 1;
+    }
   });
 
-  await prisma.highRiskArea.deleteMany({});
+  const existingAreas = await prisma.highRiskArea.findMany();
+  const existingKeys = new Set(
+    existingAreas.map((a) => `${a.area}|${a.hazardType}`),
+  );
 
-  const highRiskAreas = [];
+  const newHighRiskAreas = [];
+  const updatedAreas = [];
+  const removedKeys = new Set(existingKeys);
+
   for (const [key, count] of Object.entries(areaTypeCount)) {
+    const [area, hazardType] = key.split("|");
+    const highCount = areaTypeHighCount[key] || 0;
+
     if (count >= HIGH_RISK_THRESHOLD) {
-      const [area, hazardType] = key.split("|");
-      highRiskAreas.push({
-        area,
-        hazardType,
-        hazardCount: count,
-        alertMessage: `${area}近期${HAZARD_TYPE_LABEL[hazardType] || hazardType}达${count}起，属于风险高发区，请加强巡防！`,
-      });
+      const alertMessage =
+        highCount > 0
+          ? `${area}近期${HAZARD_TYPE_LABEL[hazardType] || hazardType}达${count}起，其中中高风险${highCount}起，属于风险高发区，请加强巡防！`
+          : `${area}近期${HAZARD_TYPE_LABEL[hazardType] || hazardType}达${count}起，属于风险高发区，请加强巡防！`;
+
+      if (existingKeys.has(key)) {
+        updatedAreas.push({
+          where: { area_hazardType: { area, hazardType } },
+          data: {
+            hazardCount: count,
+            alertMessage,
+          },
+        });
+        removedKeys.delete(key);
+      } else {
+        newHighRiskAreas.push({
+          area,
+          hazardType,
+          hazardCount: count,
+          alertMessage,
+        });
+      }
     }
   }
 
-  if (highRiskAreas.length > 0) {
-    await prisma.highRiskArea.createMany({
-      data: highRiskAreas,
-    });
-  }
+  await prisma.$transaction(async (tx) => {
+    for (const update of updatedAreas) {
+      await tx.highRiskArea.update(update);
+    }
 
-  return highRiskAreas;
+    if (newHighRiskAreas.length > 0) {
+      await tx.highRiskArea.createMany({
+        data: newHighRiskAreas,
+      });
+    }
+
+    for (const key of removedKeys) {
+      const [area, hazardType] = key.split("|");
+      await tx.highRiskArea.delete({
+        where: { area_hazardType: { area, hazardType } },
+      });
+    }
+  });
+
+  return {
+    added: newHighRiskAreas,
+    updated: updatedAreas,
+    removed: Array.from(removedKeys),
+  };
 }
 
 async function checkAndHandleRebound(hazardId, newTrend, newLevel, operator) {
@@ -328,6 +381,16 @@ async function canLiftResponse(eventId) {
           packageResponsibilities: true,
         },
       },
+      hazard: {
+        select: {
+          riskLevel: true,
+          status: true,
+          disposalRecords: {
+            orderBy: { createdAt: "desc" },
+            take: 1,
+          },
+        },
+      },
     },
   });
 
@@ -337,22 +400,48 @@ async function canLiftResponse(eventId) {
     return { canLift: false, reason: "响应已解除" };
   }
 
+  if (
+    event.hazard.riskLevel !== RISK_LEVEL.LOW &&
+    event.hazard.riskLevel !== RISK_LEVEL.NORMAL
+  ) {
+    return {
+      canLift: false,
+      reason: "隐患当前风险等级未降到可控级别（低风险/一般）",
+    };
+  }
+
   const recentAssessments = event.situationAssessments;
   if (recentAssessments.length < 2) {
     return { canLift: false, reason: "需要至少2次连续态势研判" };
   }
 
-  const allDown = recentAssessments.every(
+  const allNormal = recentAssessments.every(
     (a) =>
-      (a.currentLevel === RISK_LEVEL.LOW ||
-        a.currentLevel === RISK_LEVEL.NORMAL) &&
-      a.riskTrend === RISK_TREND.DOWN,
+      a.currentLevel === RISK_LEVEL.NORMAL && a.riskTrend === RISK_TREND.DOWN,
   );
 
-  if (!allDown) {
+  if (!allNormal) {
     return {
       canLift: false,
-      reason: "近2次研判结果未满足连续下降至可控级别",
+      reason: "近2次研判结果未满足连续下降至一般级别",
+    };
+  }
+
+  const lastDisposal = event.hazard.disposalRecords[0];
+  if (!lastDisposal || !lastDisposal.isVerified) {
+    return {
+      canLift: false,
+      reason: "最后一次处置记录未核实通过，不能解除管控",
+    };
+  }
+
+  if (
+    lastDisposal.currentLevel !== RISK_LEVEL.LOW &&
+    lastDisposal.currentLevel !== RISK_LEVEL.NORMAL
+  ) {
+    return {
+      canLift: false,
+      reason: "最后一次处置记录风险等级未降到可控级别",
     };
   }
 
