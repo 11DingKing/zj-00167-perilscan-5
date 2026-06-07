@@ -58,6 +58,14 @@ const prisma = new PrismaClient();
 
 const HIGH_RISK_THRESHOLD = 3;
 
+function getMasterHazardWhereClause(additionalWhere = {}) {
+  return {
+    ...additionalWhere,
+    isDuplicate: false,
+    masterHazardId: null,
+  };
+}
+
 async function generateHazardNo() {
   const now = new Date();
   const year = now.getFullYear();
@@ -65,34 +73,42 @@ async function generateHazardNo() {
 
   const prefix = `YH${year}${month}`;
 
-  const lastHazard = await prisma.riskHazard.findFirst({
+  const allHazards = await prisma.riskHazard.findMany({
     where: {
       hazardNo: {
         startsWith: prefix,
       },
     },
-    orderBy: {
-      hazardNo: "desc",
-    },
+    select: { hazardNo: true },
   });
 
-  let sequence = 1;
-  if (lastHazard) {
-    const lastSeq = parseInt(lastHazard.hazardNo.slice(prefix.length));
-    sequence = lastSeq + 1;
+  let maxSequence = 0;
+  for (const h of allHazards) {
+    const seqStr = h.hazardNo.slice(prefix.length);
+    const seq = parseInt(seqStr, 10);
+    if (!isNaN(seq) && seq > maxSequence) {
+      maxSequence = seq;
+    }
   }
 
+  const sequence = maxSequence + 1;
   return `${prefix}${String(sequence).padStart(4, "0")}`;
 }
 
 function formatHazard(hazard) {
   if (!hazard) return null;
+  const allSourcesArray = JSON.parse(hazard.allSources || "[]");
+  const allSourceLabels = allSourcesArray.map(
+    (s) => HAZARD_SOURCE_LABEL[s] || s,
+  );
   return {
     ...hazard,
     typeLabel: HAZARD_TYPE_LABEL[hazard.type] || hazard.type,
     riskLevelLabel: RISK_LEVEL_LABEL[hazard.riskLevel] || hazard.riskLevel,
     sourceLabel: HAZARD_SOURCE_LABEL[hazard.source] || hazard.source,
     statusLabel: HAZARD_STATUS_LABEL[hazard.status] || hazard.status,
+    allSources: allSourcesArray,
+    allSourceLabels,
   };
 }
 
@@ -108,7 +124,7 @@ function formatDisposalRecord(record) {
 
 async function updateHighRiskAreas() {
   const hazards = await prisma.riskHazard.findMany({
-    where: {
+    where: getMasterHazardWhereClause({
       status: {
         in: [
           HAZARD_STATUS.PENDING,
@@ -117,7 +133,7 @@ async function updateHighRiskAreas() {
         ],
       },
       isResolved: false,
-    },
+    }),
     select: {
       area: true,
       type: true,
@@ -465,6 +481,228 @@ function calculateResponseDuration(startedAt, endedAt) {
   return Math.round(diffMs / (1000 * 60 * 60));
 }
 
+function generateSimilarityHash(type, area, description) {
+  const cleanDesc = description
+    .toLowerCase()
+    .replace(/[^\u4e00-\u9fa5a-z0-9]/g, "")
+    .slice(0, 100);
+  let hash = 0;
+  const str = `${type}|${area}|${cleanDesc}`;
+  for (let i = 0; i < str.length; i++) {
+    const char = str.charCodeAt(i);
+    hash = (hash << 5) - hash + char;
+    hash = hash & hash;
+  }
+  return Math.abs(hash).toString(16);
+}
+
+function calculateTextSimilarity(text1, text2) {
+  const clean1 = text1.toLowerCase().replace(/[^\u4e00-\u9fa5a-z0-9]/g, "");
+  const clean2 = text2.toLowerCase().replace(/[^\u4e00-\u9fa5a-z0-9]/g, "");
+
+  if (clean1 === clean2) return 1;
+  if (clean1.length === 0 || clean2.length === 0) return 0;
+
+  const set1 = new Set();
+  const set2 = new Set();
+  const ngramSize = 2;
+
+  for (let i = 0; i <= clean1.length - ngramSize; i++) {
+    set1.add(clean1.slice(i, i + ngramSize));
+  }
+  for (let i = 0; i <= clean2.length - ngramSize; i++) {
+    set2.add(clean2.slice(i, i + ngramSize));
+  }
+
+  let intersection = 0;
+  for (const gram of set1) {
+    if (set2.has(gram)) intersection++;
+  }
+
+  const union = set1.size + set2.size - intersection;
+  return union > 0 ? intersection / union : 0;
+}
+
+async function findDuplicateHazard(type, area, description, excludeId = null) {
+  const similarityHash = generateSimilarityHash(type, area, description);
+
+  const thirtyDaysAgo = new Date();
+  thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+
+  const candidates = await prisma.riskHazard.findMany({
+    where: {
+      type,
+      area,
+      isDuplicate: false,
+      masterHazardId: null,
+      createdAt: { gte: thirtyDaysAgo },
+      id: excludeId ? { not: excludeId } : undefined,
+      OR: [{ similarityHash }, { similarityHash: null }],
+    },
+  });
+
+  let bestMatch = null;
+  let bestScore = 0;
+  const SIMILARITY_THRESHOLD = 0.7;
+
+  for (const candidate of candidates) {
+    const score = calculateTextSimilarity(description, candidate.description);
+    if (score > bestScore && score >= SIMILARITY_THRESHOLD) {
+      bestScore = score;
+      bestMatch = candidate;
+    }
+  }
+
+  return bestMatch ? { hazard: bestMatch, similarity: bestScore } : null;
+}
+
+async function mergeHazard(masterHazard, newHazardData) {
+  const existingSources = JSON.parse(masterHazard.allSources || "[]");
+  const newSource = newHazardData.source;
+
+  const allSources = existingSources.includes(newSource)
+    ? existingSources
+    : [...existingSources, newSource];
+
+  if (!existingSources.includes(masterHazard.source)) {
+    allSources.unshift(masterHazard.source);
+  }
+
+  const highestLevel = [masterHazard.riskLevel, newHazardData.riskLevel].sort(
+    (a, b) => {
+      const levelOrder = { HIGH: 0, MEDIUM: 1, LOW: 2, NORMAL: 3 };
+      return levelOrder[a] - levelOrder[b];
+    },
+  )[0];
+
+  const isKeyControl =
+    highestLevel === RISK_LEVEL.HIGH || highestLevel === RISK_LEVEL.MEDIUM;
+
+  const earliestDeadline =
+    masterHazard.deadline && newHazardData.deadline
+      ? masterHazard.deadline < new Date(newHazardData.deadline)
+        ? masterHazard.deadline
+        : new Date(newHazardData.deadline)
+      : masterHazard.deadline || newHazardData.deadline
+        ? new Date(newHazardData.deadline || masterHazard.deadline)
+        : null;
+
+  const duplicateHazard = await prisma.riskHazard.create({
+    data: {
+      ...newHazardData,
+      hazardNo: await generateHazardNo(),
+      isDuplicate: true,
+      masterHazardId: masterHazard.id,
+      mergedAt: new Date(),
+      allSources: JSON.stringify([newSource]),
+      similarityHash: generateSimilarityHash(
+        newHazardData.type,
+        newHazardData.area,
+        newHazardData.description,
+      ),
+      isKeyControl,
+      status: isKeyControl ? HAZARD_STATUS.PROCESSING : HAZARD_STATUS.PENDING,
+      deadline: newHazardData.deadline
+        ? new Date(newHazardData.deadline)
+        : null,
+    },
+  });
+
+  const updatedMaster = await prisma.riskHazard.update({
+    where: { id: masterHazard.id },
+    data: {
+      allSources: JSON.stringify(allSources),
+      riskLevel: highestLevel,
+      isKeyControl,
+      deadline: earliestDeadline,
+      responsibleUnit:
+        masterHazard.responsibleUnit || newHazardData.responsibleUnit,
+      controlMeasures:
+        masterHazard.controlMeasures || newHazardData.controlMeasures,
+      similarityHash: generateSimilarityHash(
+        masterHazard.type,
+        masterHazard.area,
+        masterHazard.description,
+      ),
+    },
+  });
+
+  return {
+    masterHazard: updatedMaster,
+    duplicateHazard,
+    merged: true,
+    mergeCount: allSources.length,
+  };
+}
+
+async function createNewMasterHazard(hazardData) {
+  const similarityHash = generateSimilarityHash(
+    hazardData.type,
+    hazardData.area,
+    hazardData.description,
+  );
+
+  const isKeyControl =
+    hazardData.riskLevel === RISK_LEVEL.HIGH ||
+    hazardData.riskLevel === RISK_LEVEL.MEDIUM;
+  const status = isKeyControl
+    ? HAZARD_STATUS.PROCESSING
+    : HAZARD_STATUS.PENDING;
+
+  const hazard = await prisma.riskHazard.create({
+    data: {
+      ...hazardData,
+      hazardNo: await generateHazardNo(),
+      isKeyControl,
+      status,
+      isDuplicate: false,
+      masterHazardId: null,
+      allSources: JSON.stringify([hazardData.source]),
+      similarityHash,
+      deadline: hazardData.deadline ? new Date(hazardData.deadline) : null,
+    },
+  });
+
+  return { masterHazard: hazard, merged: false, mergeCount: 1 };
+}
+
+function calculateKeyControlOnTimeRate(keyControlHazards, now = new Date()) {
+  const dueHazards = keyControlHazards.filter((h) => {
+    if (!h.deadline) return false;
+    if (h.deadline > now) return false;
+    return true;
+  });
+
+  if (dueHazards.length === 0) {
+    return {
+      rate: 0,
+      onTimeCount: 0,
+      dueCount: 0,
+      totalCount: keyControlHazards.length,
+    };
+  }
+
+  const onTimeCount = dueHazards.filter((h) => {
+    if (
+      h.status === HAZARD_STATUS.CLOSED ||
+      h.status === HAZARD_STATUS.RESOLVED
+    ) {
+      return h.verifiedAt ? h.verifiedAt <= h.deadline : true;
+    }
+    return false;
+  }).length;
+
+  const rate = Math.round((onTimeCount / dueHazards.length) * 100);
+
+  return {
+    rate,
+    onTimeCount,
+    dueCount: dueHazards.length,
+    totalCount: keyControlHazards.length,
+    pendingDueCount: dueHazards.length - onTimeCount,
+  };
+}
+
 module.exports = {
   generateHazardNo,
   formatHazard,
@@ -481,4 +719,11 @@ module.exports = {
   formatResponseAdjustment,
   canLiftResponse,
   calculateResponseDuration,
+  generateSimilarityHash,
+  calculateTextSimilarity,
+  findDuplicateHazard,
+  mergeHazard,
+  createNewMasterHazard,
+  getMasterHazardWhereClause,
+  calculateKeyControlOnTimeRate,
 };

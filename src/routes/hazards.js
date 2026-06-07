@@ -21,6 +21,10 @@ const {
   canResolveHazard,
   formatMajorRiskEvent,
   calculateResponseDuration,
+  findDuplicateHazard,
+  mergeHazard,
+  createNewMasterHazard,
+  getMasterHazardWhereClause,
 } = require("../utils/helpers");
 const { RESPONSE_LEVEL_LABEL, RESPONSE_STATUS_LABEL } = require("../constants");
 
@@ -29,7 +33,8 @@ const prisma = new PrismaClient();
 
 router.get("/", async (req, res, next) => {
   try {
-    const query = queryHazardSchema.parse(req.query);
+    const { includeDuplicates, ...queryParams } = req.query;
+    const query = queryHazardSchema.parse(queryParams);
     const { page = 1, pageSize = 10, ...filters } = query;
 
     const where = {};
@@ -43,10 +48,13 @@ router.get("/", async (req, res, next) => {
     if (typeof filters.isMajorRiskEvent === "boolean")
       where.isMajorRiskEvent = filters.isMajorRiskEvent;
 
+    const finalWhere =
+      includeDuplicates === "true" ? where : getMasterHazardWhereClause(where);
+
     const [total, hazards] = await Promise.all([
-      prisma.riskHazard.count({ where }),
+      prisma.riskHazard.count({ where: finalWhere }),
       prisma.riskHazard.findMany({
-        where,
+        where: finalWhere,
         skip: (page - 1) * pageSize,
         take: pageSize,
         orderBy: [
@@ -60,6 +68,7 @@ router.get("/", async (req, res, next) => {
             select: {
               disposalRecords: true,
               majorRiskEvents: true,
+              duplicateHazards: true,
             },
           },
         },
@@ -70,6 +79,7 @@ router.get("/", async (req, res, next) => {
       ...formatHazard(h),
       disposalCount: h._count.disposalRecords,
       majorRiskEventCount: h._count.majorRiskEvents,
+      duplicateCount: h._count.duplicateHazards,
     }));
 
     res.json({
@@ -77,6 +87,7 @@ router.get("/", async (req, res, next) => {
       data: {
         list: formattedHazards,
         total,
+        deduplicated: includeDuplicates !== "true",
         page,
         pageSize,
         totalPages: Math.ceil(total / pageSize),
@@ -110,6 +121,10 @@ router.get("/:id", async (req, res, next) => {
             },
           },
         },
+        duplicateHazards: {
+          orderBy: { createdAt: "desc" },
+        },
+        masterHazard: true,
       },
     });
 
@@ -133,6 +148,10 @@ router.get("/:id", async (req, res, next) => {
         responseDuration: calculateResponseDuration(e.startedAt, e.endedAt),
       };
     });
+    formatted.duplicateHazards = hazard.duplicateHazards.map(formatHazard);
+    formatted.masterHazard = hazard.masterHazard
+      ? formatHazard(hazard.masterHazard)
+      : null;
 
     res.json({
       success: true,
@@ -147,31 +166,38 @@ router.post("/", async (req, res, next) => {
   try {
     const body = createHazardSchema.parse(req.body);
 
-    const hazardNo = await generateHazardNo();
+    const duplicateResult = await findDuplicateHazard(
+      body.type,
+      body.area,
+      body.description,
+    );
 
-    const isKeyControl =
-      body.riskLevel === RISK_LEVEL.HIGH ||
-      body.riskLevel === RISK_LEVEL.MEDIUM;
-    const status = isKeyControl
-      ? HAZARD_STATUS.PROCESSING
-      : HAZARD_STATUS.PENDING;
+    let result;
+    let message;
 
-    const data = {
-      ...body,
-      hazardNo,
-      isKeyControl,
-      status,
-      deadline: body.deadline ? new Date(body.deadline) : null,
-    };
-
-    const hazard = await prisma.riskHazard.create({ data });
+    if (duplicateResult) {
+      result = await mergeHazard(duplicateResult.hazard, body);
+      const similarityPct = Math.round(duplicateResult.similarity * 100);
+      message = `该隐患与已有记录相似度达${similarityPct}%，已自动合并归集，来源已追加到主记录`;
+    } else {
+      result = await createNewMasterHazard(body);
+      message = "隐患登记成功";
+    }
 
     await updateHighRiskAreas();
 
+    const responseData = {
+      ...formatHazard(result.masterHazard),
+      merged: result.merged,
+      mergeCount: result.mergeCount,
+      similarity: duplicateResult?.similarity,
+      duplicateHazardNo: result.duplicateHazard?.hazardNo,
+    };
+
     res.status(201).json({
       success: true,
-      data: formatHazard(hazard),
-      message: "隐患登记成功",
+      data: responseData,
+      message,
     });
   } catch (error) {
     next(error);

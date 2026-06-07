@@ -14,6 +14,7 @@ model RiskHazard {
   area             String
   description      String
   source           String
+  allSources       String           @default("[]")
   riskLevel        String
   status           String           @default("PENDING")
   isKeyControl     Boolean          @default(false)
@@ -24,8 +25,14 @@ model RiskHazard {
   isResolved       Boolean          @default(false)
   verifiedBy       String?
   verifiedAt       DateTime?
+  similarityHash   String?
+  isDuplicate      Boolean          @default(false)
+  masterHazardId   Int?
+  mergedAt         DateTime?
   createdAt        DateTime         @default(now())
   updatedAt        DateTime         @updatedAt
+  masterHazard     RiskHazard?      @relation("HazardMerge", fields: [masterHazardId], references: [id])
+  duplicateHazards RiskHazard[]     @relation("HazardMerge")
   disposalRecords  DisposalRecord[]
   levelChanges     RiskLevelChange[]
   majorRiskEvents  MajorRiskEvent[]

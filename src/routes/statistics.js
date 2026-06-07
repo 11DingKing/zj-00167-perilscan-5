@@ -42,6 +42,8 @@ const {
 const {
   updateHighRiskAreas,
   calculateResponseDuration,
+  getMasterHazardWhereClause,
+  calculateKeyControlOnTimeRate,
 } = require("../utils/helpers");
 const { RESPONSE_LEVEL_LABEL, RESPONSE_STATUS_LABEL } = require("../constants");
 
@@ -50,26 +52,33 @@ const prisma = new PrismaClient();
 
 router.get("/", async (req, res, next) => {
   try {
-    const [allHazards, keyControlHazards, highRiskAreas, majorRiskEvents] =
-      await Promise.all([
-        prisma.riskHazard.findMany(),
-        prisma.riskHazard.findMany({
-          where: { isKeyControl: true },
-        }),
-        prisma.highRiskArea.findMany({
-          orderBy: { hazardCount: "desc" },
-        }),
-        prisma.majorRiskEvent.findMany({
-          include: {
-            hazard: {
-              select: {
-                area: true,
-                type: true,
-              },
+    const masterWhere = getMasterHazardWhereClause();
+    const [
+      allHazards,
+      allHazardsWithDuplicates,
+      keyControlHazards,
+      highRiskAreas,
+      majorRiskEvents,
+    ] = await Promise.all([
+      prisma.riskHazard.findMany({ where: masterWhere }),
+      prisma.riskHazard.findMany(),
+      prisma.riskHazard.findMany({
+        where: getMasterHazardWhereClause({ isKeyControl: true }),
+      }),
+      prisma.highRiskArea.findMany({
+        orderBy: { hazardCount: "desc" },
+      }),
+      prisma.majorRiskEvent.findMany({
+        include: {
+          hazard: {
+            select: {
+              area: true,
+              type: true,
             },
           },
-        }),
-      ]);
+        },
+      }),
+    ]);
 
     const typeStats = {};
     Object.values(HAZARD_TYPE).forEach((type) => {
@@ -90,7 +99,10 @@ router.get("/", async (req, res, next) => {
     const sourceStats = {};
     Object.values(HAZARD_SOURCE).forEach((source) => {
       sourceStats[source] = {
-        count: allHazards.filter((h) => h.source === source).length,
+        count: allHazards.filter((h) => {
+          const sources = JSON.parse(h.allSources || "[]");
+          return sources.includes(source);
+        }).length,
         label: HAZARD_SOURCE_LABEL[source],
       };
     });
@@ -126,21 +138,10 @@ router.get("/", async (req, res, next) => {
       }));
 
     const now = new Date();
-    const onTimeKeyControl = keyControlHazards.filter((h) => {
-      if (!h.deadline) return true;
-      if (
-        h.status === HAZARD_STATUS.CLOSED ||
-        h.status === HAZARD_STATUS.RESOLVED
-      ) {
-        return h.verifiedAt ? h.verifiedAt <= h.deadline : true;
-      }
-      return h.deadline >= now;
-    });
-
-    const keyControlOnTimeRate =
-      keyControlHazards.length > 0
-        ? Math.round((onTimeKeyControl.length / keyControlHazards.length) * 100)
-        : 0;
+    const onTimeRateResult = calculateKeyControlOnTimeRate(
+      keyControlHazards,
+      now,
+    );
 
     const resolvedCount = allHazards.filter(
       (h) => h.status === HAZARD_STATUS.CLOSED,
@@ -170,6 +171,8 @@ router.get("/", async (req, res, next) => {
     const reboundCount = allHazards.filter(
       (h) => h.status === HAZARD_STATUS.REBOUND,
     ).length;
+
+    const duplicateCount = allHazardsWithDuplicates.length - allHazards.length;
 
     const formattedHighRiskAreas = highRiskAreas.map((area) => ({
       ...area,
@@ -266,6 +269,9 @@ router.get("/", async (req, res, next) => {
       data: {
         overview: {
           totalCount: allHazards.length,
+          totalCountWithDuplicates: allHazardsWithDuplicates.length,
+          duplicateCount,
+          deduplicated: true,
           keyControlCount: keyControlHazards.length,
           pendingCount,
           processingCount,
@@ -273,7 +279,13 @@ router.get("/", async (req, res, next) => {
           resolvedCount: resolvedClosedCount,
           reboundCount,
           resolutionRate,
-          keyControlOnTimeRate,
+          keyControlOnTimeRate: onTimeRateResult.rate,
+          keyControlOnTimeDetail: {
+            onTimeCount: onTimeRateResult.onTimeCount,
+            dueCount: onTimeRateResult.dueCount,
+            pendingDueCount: onTimeRateResult.pendingDueCount,
+            totalKeyControl: onTimeRateResult.totalCount,
+          },
           majorRiskEventCount,
           activeMajorRiskEvents,
           liftedMajorRiskEvents,
@@ -323,20 +335,28 @@ router.get("/high-risk-areas", async (req, res, next) => {
 
 router.get("/key-control", async (req, res, next) => {
   try {
-    const { page = 1, pageSize = 10 } = req.query;
+    const { page = 1, pageSize = 10, includeDuplicates } = req.query;
     const pageNum = parseInt(page);
     const size = parseInt(pageSize);
 
+    const where =
+      includeDuplicates === "true"
+        ? { isKeyControl: true }
+        : getMasterHazardWhereClause({ isKeyControl: true });
+
     const [total, hazards] = await Promise.all([
-      prisma.riskHazard.count({ where: { isKeyControl: true } }),
+      prisma.riskHazard.count({ where }),
       prisma.riskHazard.findMany({
-        where: { isKeyControl: true },
+        where,
         skip: (pageNum - 1) * size,
         take: size,
         orderBy: [{ riskLevel: "asc" }, { deadline: "asc" }],
         include: {
           _count: {
-            select: { disposalRecords: true },
+            select: {
+              disposalRecords: true,
+              duplicateHazards: true,
+            },
           },
         },
       }),
@@ -361,6 +381,11 @@ router.get("/key-control", async (req, res, next) => {
         ? Math.ceil((h.deadline - now) / (1000 * 60 * 60 * 24))
         : null;
 
+      const allSourcesArray = JSON.parse(h.allSources || "[]");
+      const allSourceLabels = allSourcesArray.map(
+        (s) => HAZARD_SOURCE_LABEL[s] || s,
+      );
+
       return {
         id: h.id,
         hazardNo: h.hazardNo,
@@ -378,6 +403,9 @@ router.get("/key-control", async (req, res, next) => {
         isOverdue,
         daysRemaining,
         disposalCount: h._count.disposalRecords,
+        duplicateCount: h._count.duplicateHazards,
+        allSources: allSourcesArray,
+        allSourceLabels,
       };
     });
 
@@ -386,6 +414,7 @@ router.get("/key-control", async (req, res, next) => {
       data: {
         list: formattedHazards,
         total,
+        deduplicated: includeDuplicates !== "true",
         page: pageNum,
         pageSize: size,
         totalPages: Math.ceil(total / size),
@@ -399,7 +428,12 @@ router.get("/key-control", async (req, res, next) => {
 
 router.get("/trend", async (req, res, next) => {
   try {
+    const { includeDuplicates } = req.query;
+    const where =
+      includeDuplicates === "true" ? {} : getMasterHazardWhereClause();
+
     const allHazards = await prisma.riskHazard.findMany({
+      where,
       include: {
         disposalRecords: {
           orderBy: { createdAt: "asc" },
